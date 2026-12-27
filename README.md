@@ -6,7 +6,7 @@ Opens iPhone photos (`.heic`) and iPhone videos (`.mov`) in the Photos app of Wi
 
 <p align="center">One setup file. Windows 10 version 2004 or newer, 64-bit. Free for noncommercial use.</p>
 
-**[SCREENSHOT GOES HERE: docs/screen-photos.png, the Photos app with a made-up picture open, no private photo]**
+![The Photos app on Windows 10 with a .heic picture open](docs/screen-photos.png)
 
 ## The problem it fixes
 
