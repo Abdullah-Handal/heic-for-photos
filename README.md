@@ -87,12 +87,12 @@ If you want to install Microsoft's own HEVC add-on later, remove this one first.
 You need Python and the FFmpeg package named in [NOTICE.md](NOTICE.md). In a command window, in the project folder:
 
 1. Get the compiler: `python -m pip install --target tools ziglang==0.17.1`
-2. Copy the folders `include`, `lib` and `bin` of the FFmpeg package into `tools\ffmpeg`.
+2. Copy the folders `include` and `lib` of the FFmpeg package into `tools\ffmpeg`. Then make a folder `tools\ffmpeg\bin` with only these three files from the package's `bin` folder: `avcodec-63.dll`, `avutil-61.dll` and `swresample-7.dll`.
 3. Run `native\build.cmd`, then `native\install.cmd`.
 
 `native\uninstall.cmd` takes the decoder out again. After that you can delete the folder `%LOCALAPPDATA%\Programs\HevcDecoder`.
 
-The setup file is made with Inno Setup: `publish\installer\build.cmd`.
+The setup file is made with Inno Setup 7. Install it into `tools\inno`, then run `publish\installer\build.cmd`. The finished file lies in `publish\installer\out`.
 
 ## License
 
