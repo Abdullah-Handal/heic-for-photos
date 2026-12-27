@@ -75,7 +75,7 @@ If you want to install Microsoft's own HEVC add-on later, remove this one first.
 <details>
 <summary><b>Known limits</b></summary>
 
-- iPhone HDR videos play, but they look a little pale: Windows does not recognise the kind of HDR they use. Normal videos and photos have the right colors.
+- iPhone HDR videos are shown in ordinary colors, without the extra brightness of HDR. On a very busy PC a 4K one can stutter. Their previews in folders look a little pale.
 - Greyscale `.heic` pictures do not open, and neither does a rare kind that stores full color detail (4:4:4).
 - Windows sometimes keeps a damaged video open for a while after it tried to make the preview. Until then you cannot delete that file.
 - Programs that you start as administrator do not see the decoder.

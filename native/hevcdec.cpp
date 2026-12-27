@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <d3d10.h>
 #include <d3d11.h>
+#include <d3dcompiler.h>
 #include <mfapi.h>
 #include <codecapi.h>
 #include <mferror.h>
@@ -43,17 +44,196 @@ struct Lock {
     ~Lock() { LeaveCriticalSection(&cs); }
 };
 
+// The graphics device's own lock. A player may hold it while it asks for a picture, and our work on the device waits for it:
+// with a lock of ours around that work, each waited for the other for ever (provoked 2026-12-27). So this one, and no other.
+struct DeviceLock {
+    ID3D10Multithread *all = nullptr;
+    explicit DeviceLock(ID3D11Device *d) {
+        if (SUCCEEDED(d->QueryInterface(__uuidof(ID3D10Multithread), reinterpret_cast<void **>(&all)))) all->Enter();
+    }
+    ~DeviceLock() {
+        if (all) all->Leave();
+        drop(all);
+    }
+};
+
+// iPhone HDR video (HLG, 10 bits) to ordinary video (8 bits), on the chip. Windows' file reader does not know HLG and gives
+// "unknown", so a player takes the signal for ordinary video: white comes out at 192 of 255, pale. Telling it HLG is no way out:
+// graphics drivers may not know it either, then Windows converts by itself, slowly and blown out (all measured 2026-12-27).
+// Colours up to 0.8 of ordinary white (203 nits, BT.2408) stay as they are, the brighter lights share what is left at the top.
+// 8 bits, because writing and reading twice as much took the chip longer. A table instead of the formula was hardly faster and
+// up to 13 of 255 off in strong colours.
+class Tone {
+    volatile LONG refs = 1;
+    ID3D11DeviceContext *notes = nullptr;  // the work is written down here and handed over in one go: the player draws beside us
+    ID3D11VertexShader *corners = nullptr;
+    ID3D11PixelShader *light = nullptr, *colour = nullptr;
+    ID3D11SamplerState *between = nullptr;
+    ID3D11Buffer *cut = nullptr;
+    ID3D11Texture2D *spare[4] = {};  // changed pictures nobody needs any more, for the next ones
+
+    ~Tone() {
+        for (ID3D11Texture2D *&t : spare) drop(t);
+        drop(cut);
+        drop(between);
+        drop(colour);
+        drop(light);
+        drop(corners);
+        drop(notes);
+    }
+
+    HRESULT init(ID3D11Device *d) {
+        static const char code[] = R"(
+Texture2DArray<float> Y : register(t0);
+Texture2DArray<float2> C : register(t1);
+SamplerState S : register(s0);
+cbuffer Cut : register(b0) { float2 cut, last; }    // last: the last colours that can be seen, spare rows come after them
+float4 corners(uint i : SV_VertexID) : SV_Position { return float4(i == 1 ? 3 : -1, i == 2 ? -3 : 1, 0, 1); }
+float3 look(float y, float2 c) {
+    y = (y * 65535 / 64 - 64) / 876;                                                   // the 10 bits lie at the upper end
+    c = (c * 65535 / 64 - 512) / 896;
+    float3 s = saturate(y + float3(1.4746 * c.y, -.16455 * c.x - .57135 * c.y, 1.8814 * c.x));     // BT.2020
+    float3 e = s <= .5 ? s * s / 3 : (exp((s - .55991073) / .17883277) + .28466892) / 12;          // HLG, BT.2100
+    float3 o = mul(float3x3(1.6605, -.5876, -.0728, -.1246, 1.1329, -.0083, -.0182, -.1006, 1.1187), e);    // to BT.709
+    o *= 1000 / 203. * pow(dot(e, float3(.2627, .678, .0593)), .2);                    // on a screen of 1000 nits; 1 = white
+    float top = max(o.r, max(o.g, o.b)), u = max(top - .8, 0) / .2, all = (1000 / 203. - .8) / .2;
+    if (top > .8) o *= (.8 + .2 * u * (1 + u / (all * all)) / (1 + u)) / top;          // one factor for all three keeps the shade
+    o = pow(saturate(o), 1 / 2.2);
+    y = dot(o, float3(.2126, .7152, .0722));
+    return float3(16 + 219 * y, 128 + 224 * (o.b - y) / 1.8556, 128 + 224 * (o.r - y) / 1.5748) / 255;
+}
+float light(float4 p : SV_Position) : SV_Target {
+    float3 n;
+    C.GetDimensions(n.x, n.y, n.z);
+    float2 q = p.xy + cut;
+    return look(Y.Load(int4(q, 0, 0)), C.SampleLevel(S, float3(min(float2(q.x / 2 + .25, q.y / 2), last) / n.xy, 0), 0)).x;
+}
+float2 colour(float4 p : SV_Position) : SV_Target {
+    float3 n;
+    Y.GetDimensions(n.x, n.y, n.z);
+    float2 q = p.xy * 2 + cut;
+    return look(Y.SampleLevel(S, float3(float2(q.x - .5, q.y) / n.xy, 0), 0), C.Load(int4(q / 2, 0, 0))).yz;
+}
+)";
+        UINT from = 0, to = 0;
+        d->CheckFormatSupport(DXGI_FORMAT_P010, &from);
+        d->CheckFormatSupport(DXGI_FORMAT_NV12, &to);
+        if (!(from & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE) || !(to & D3D11_FORMAT_SUPPORT_RENDER_TARGET)) return E_FAIL;
+        static HMODULE lib = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);  // a part of Windows
+        const auto compile = lib ? reinterpret_cast<decltype(&D3DCompile)>(reinterpret_cast<void *>(GetProcAddress(lib, "D3DCompile"))) : nullptr;
+        ID3DBlob *b[3] = {};
+        const char *const names[3] = {"corners", "light", "colour"};
+        HRESULT hr = compile ? S_OK : E_FAIL;
+        for (int i = 0; i < 3 && SUCCEEDED(hr); i++)
+            hr = compile(code, sizeof code - 1, nullptr, nullptr, nullptr, names[i], i ? "ps_4_0" : "vs_4_0", 0, 0, &b[i], nullptr);
+        if (SUCCEEDED(hr)) hr = d->CreateVertexShader(b[0]->GetBufferPointer(), b[0]->GetBufferSize(), nullptr, &corners);
+        if (SUCCEEDED(hr)) hr = d->CreatePixelShader(b[1]->GetBufferPointer(), b[1]->GetBufferSize(), nullptr, &light);
+        if (SUCCEEDED(hr)) hr = d->CreatePixelShader(b[2]->GetBufferPointer(), b[2]->GetBufferSize(), nullptr, &colour);
+        for (ID3DBlob *&x : b) drop(x);
+        D3D11_SAMPLER_DESC s = {};
+        s.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+        s.AddressU = s.AddressV = s.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        if (SUCCEEDED(hr)) hr = d->CreateSamplerState(&s, &between);
+        const D3D11_BUFFER_DESC c = {16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        if (SUCCEEDED(hr)) hr = d->CreateBuffer(&c, nullptr, &cut);
+        return SUCCEEDED(hr) ? d->CreateDeferredContext(0, &notes) : hr;
+    }
+
+public:
+    UINT refused = 0;  // what a program wished for and this chip cannot do together with the change: not asked for each time again
+
+    static Tone *make(ID3D11Device *d) {
+        Tone *t = new (std::nothrow) Tone;
+        if (t && FAILED(t->init(d))) drop(t);
+        return t;
+    }
+    void AddRef() { InterlockedIncrement(&refs); }
+    void Release() {
+        if (!InterlockedDecrement(&refs)) delete this;
+    }
+
+    // A picture to draw on. A new one each time costs memory traffic: Windows may hand it out only after clearing its 12 MB (4K).
+    HRESULT take(ID3D11Device *d, const D3D11_TEXTURE2D_DESC &want, ID3D11Texture2D **p) {
+        for (ID3D11Texture2D *&place : spare) {
+            ID3D11Texture2D *t = static_cast<ID3D11Texture2D *>(InterlockedExchangePointer(reinterpret_cast<void **>(&place), nullptr));
+            D3D11_TEXTURE2D_DESC is = {};
+            if (t) t->GetDesc(&is);
+            if (t && !memcmp(&is, &want, sizeof is)) return *p = t, S_OK;
+            drop(t);
+        }
+        return d->CreateTexture2D(&want, nullptr, p);
+    }
+    // Takes over the caller's reference. Drawing already asked for on this device still sees the old picture: the device works in
+    // order. Another device (a shared texture) does not wait, so those are not used again.
+    void give(ID3D11Texture2D *t) {
+        D3D11_TEXTURE2D_DESC is = {};
+        t->GetDesc(&is);
+        t->AddRef();
+        if (t->Release() == 1 && !is.MiscFlags)  // otherwise a program still has it
+            for (ID3D11Texture2D *&place : spare)
+                if (!InterlockedCompareExchangePointer(reinterpret_cast<void **>(&place), t, nullptr)) return;
+        t->Release();
+    }
+
+    // x, y: the cut-off left and upper edge. `to` has exactly the size of what is left. The caller holds the device's lock.
+    HRESULT draw(ID3D11Device *d, ID3D11Texture2D *from, UINT slice, UINT x, UINT y, ID3D11Texture2D *to) {
+        ID3D11ShaderResourceView *in[2] = {};
+        ID3D11RenderTargetView *out[2] = {};
+        D3D11_TEXTURE2D_DESC t = {};
+        to->GetDesc(&t);
+        HRESULT hr = S_OK;
+        for (int i = 0; i < 2 && SUCCEEDED(hr); i++) {
+            const CD3D11_SHADER_RESOURCE_VIEW_DESC v(D3D11_SRV_DIMENSION_TEXTURE2DARRAY, i ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R16_UNORM,
+                                                     0, 1, slice, 1);
+            const CD3D11_RENDER_TARGET_VIEW_DESC r(D3D11_RTV_DIMENSION_TEXTURE2D, i ? DXGI_FORMAT_R8G8_UNORM : DXGI_FORMAT_R8_UNORM);
+            hr = d->CreateShaderResourceView(from, &v, &in[i]);
+            if (SUCCEEDED(hr)) hr = d->CreateRenderTargetView(to, &r, &out[i]);
+        }
+        ID3D11CommandList *list = nullptr;
+        if (SUCCEEDED(hr)) {
+            const float edge[4] = {static_cast<float>(x), static_cast<float>(y), (x + t.Width - 1) / 2.0f, (y + t.Height - 1) / 2.0f};
+            notes->UpdateSubresource(cut, 0, nullptr, edge, 0, 0);
+            notes->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            notes->VSSetShader(corners, nullptr, 0);
+            notes->PSSetShaderResources(0, 2, in);
+            notes->PSSetSamplers(0, 1, &between);
+            notes->PSSetConstantBuffers(0, 1, &cut);
+            for (UINT i = 0; i < 2; i++) {
+                const D3D11_VIEWPORT area = {0, 0, static_cast<float>(t.Width >> i), static_cast<float>(t.Height >> i), 0, 1};
+                notes->RSSetViewports(1, &area);
+                notes->OMSetRenderTargets(1, &out[i], nullptr);
+                notes->PSSetShader(i ? colour : light, nullptr, 0);
+                notes->Draw(3, 0);
+            }
+            hr = notes->FinishCommandList(FALSE, &list);
+        }
+        if (SUCCEEDED(hr)) {
+            ID3D11DeviceContext *c = nullptr;
+            d->GetImmediateContext(&c);
+            c->ExecuteCommandList(list, TRUE);  // TRUE: the player finds its own settings again
+            drop(c);
+        }
+        drop(list);
+        drop(in[0]);
+        drop(in[1]);
+        drop(out[0]);
+        drop(out[1]);
+        return hr;
+    }
+};
+
 // A picture that stays on the chip, as the buffer of a sample. A player draws straight from FFmpeg's picture: with a copy of
 // every picture its drawing waited for all decoding in progress, up to 83 of 313 pictures were lost (measured 2026-12-27).
 // FFmpeg's pictures have spare rows below the visible part, so a program that reads without the chip would take the colours
 // from the wrong place: it gets a copy of the visible part, made when it first asks.
 class Picture final : public IMFMediaBuffer, public IMF2DBuffer2, public IMFDXGIBuffer {
     volatile LONG refs = 1;
-    CRITICAL_SECTION cs;
     AVFrame *frame = nullptr;         // as long as we hold it, FFmpeg does not draw over it
     AVBufferRef *count = nullptr;     // the decoder counts the pictures handed out by the references to this
     IMFDXGIBuffer *theirs = nullptr;  // FFmpeg's picture
-    IMFMediaBuffer *own = nullptr;    // the copy, and the same again in its two other roles
+    Tone *tone = nullptr;             // HDR: the copy gets ordinary colours, and it is what a player draws
+    ID3D11Texture2D *paper = nullptr; // the copy, and the same again in its three other roles
+    IMFMediaBuffer *own = nullptr;
     IMF2DBuffer2 *own_2d = nullptr;
     IMFDXGIBuffer *volatile own_chip = nullptr;
     DWORD size = 0, used = 0;
@@ -64,20 +244,31 @@ class Picture final : public IMFMediaBuffer, public IMF2DBuffer2, public IMFDXGI
         drop(c);
         drop(own_2d);
         drop(own);
+        if (tone && paper) tone->give(paper);
+        else drop(paper);
         drop(theirs);
+        drop(tone);
         av_frame_free(&frame);
         av_buffer_unref(&count);
-        DeleteCriticalSection(&cs);
         InterlockedDecrement(&g_refs);
     }
 
     HRESULT copy() {
-        struct Lock l(cs);  // "struct": there is a function of that name in here as well
         if (own_chip) return S_OK;
+        ID3D11Device *d = nullptr;
+        reinterpret_cast<ID3D11Texture2D *>(frame->data[0])->GetDevice(&d);
+        const HRESULT hr = copy_on(d);
+        drop(d);
+        return hr;
+    }
+
+    HRESULT copy_on(ID3D11Device *d) {
+        DeviceLock l(d);
+        if (own_chip) return S_OK;  // another thread was faster
         drop(own_2d);  // of a try that failed half-way
         drop(own);
-        ID3D11Texture2D *from = reinterpret_cast<ID3D11Texture2D *>(frame->data[0]), *to = nullptr;
-        ID3D11Device *d = nullptr;
+        drop(paper);
+        ID3D11Texture2D *from = reinterpret_cast<ID3D11Texture2D *>(frame->data[0]), *&to = paper;
         ID3D11DeviceContext *c = nullptr;
         D3D11_TEXTURE2D_DESC t = {};
         from->GetDesc(&t);
@@ -85,45 +276,56 @@ class Picture final : public IMFMediaBuffer, public IMF2DBuffer2, public IMFDXGI
         t.Height = h;
         t.ArraySize = 1;
         if (bind) t.BindFlags = bind;
+        if (tone) {
+            t.Format = DXGI_FORMAT_NV12;
+            t.BindFlags = (bind && bind == tone->refused ? 0 : t.BindFlags & ~D3D11_BIND_DECODER) | D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        }
         t.MiscFlags = misc;
-        from->GetDevice(&d);
-        HRESULT hr = d->CreateTexture2D(&t, nullptr, &to);
+        HRESULT hr = tone ? tone->take(d, t, &to) : d->CreateTexture2D(&t, nullptr, &to);
+        if (FAILED(hr) && tone && bind && bind != tone->refused) {  // a chip may refuse the wish together with what the change of colours needs
+            const bool no = hr == E_INVALIDARG;
+            t.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+            hr = tone->take(d, t, &to);
+            if (no && SUCCEEDED(hr)) tone->refused = bind;
+        }
         if (SUCCEEDED(hr)) {
             const UINT x = static_cast<UINT>(frame->crop_left), y = static_cast<UINT>(frame->crop_top);
+            const UINT slice = static_cast<UINT>(reinterpret_cast<intptr_t>(frame->data[1]));
             const D3D11_BOX box = {x, y, 0, x + w, y + h, 1};
             d->GetImmediateContext(&c);
-            c->CopySubresourceRegion(to, 0, 0, 0, 0, from, static_cast<UINT>(reinterpret_cast<intptr_t>(frame->data[1])), &box);
-            hr = MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), to, 0, FALSE, &own);
+            if (tone) hr = tone->draw(d, from, slice, x, y, to);
+            else c->CopySubresourceRegion(to, 0, 0, 0, 0, from, slice, &box);
         }
+        if (SUCCEEDED(hr)) hr = MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), to, 0, FALSE, &own);
         IMFDXGIBuffer *chip = nullptr;
         if (SUCCEEDED(hr)) hr = own->SetCurrentLength(size);
         if (SUCCEEDED(hr)) hr = own->QueryInterface(__uuidof(IMF2DBuffer2), reinterpret_cast<void **>(&own_2d));
         if (SUCCEEDED(hr)) hr = own->QueryInterface(__uuidof(IMFDXGIBuffer), reinterpret_cast<void **>(&chip));
         if (SUCCEEDED(hr)) own_chip = chip;
         drop(c);
-        drop(to);
-        drop(d);
         return hr;
     }
 
-    // What to draw from: the copy once there is one, somebody may have painted on it.
-    IMFDXGIBuffer *chip() const { return own_chip ? own_chip : theirs; }
+    // What to draw from: the copy once there is one, somebody may have painted on it. HDR is changed only now, when the player
+    // draws: right after decoding, its drawing would have to wait for that.
+    IMFDXGIBuffer *chip() {
+        if (tone) copy();
+        return own_chip ? own_chip : theirs;
+    }
 
 public:
-    Picture() {
-        InterlockedIncrement(&g_refs);
-        InitializeCriticalSection(&cs);
-    }
+    Picture() { InterlockedIncrement(&g_refs); }
 
     // f: a picture on the chip without its cut edges. direct = false: a copy at once, and FFmpeg gets its picture back.
     // bind_flags, misc_flags: how the program wants its textures made, 0 = no wish.
-    HRESULT init(const AVFrame *f, bool direct, AVBufferRef *counter, UINT32 bind_flags, UINT32 misc_flags) {
+    HRESULT init(const AVFrame *f, bool direct, AVBufferRef *counter, UINT32 bind_flags, UINT32 misc_flags, Tone *change) {
         if (!(frame = av_frame_clone(f))) return E_OUTOFMEMORY;
+        if ((tone = change)) tone->AddRef();
         bind = bind_flags;
         misc = misc_flags;
         w = f->width;
         h = f->height;
-        size = used = w * h * 3 / 2 * (reinterpret_cast<AVHWFramesContext *>(f->hw_frames_ctx->data)->sw_format == AV_PIX_FMT_P010 ? 2 : 1);
+        size = used = w * h * 3 / 2 * (!tone && reinterpret_cast<AVHWFramesContext *>(f->hw_frames_ctx->data)->sw_format == AV_PIX_FMT_P010 ? 2 : 1);
         if (!direct) {
             const HRESULT hr = copy();
             av_frame_free(&frame);
@@ -156,7 +358,10 @@ public:
     }
 
     // Drawing.
-    STDMETHODIMP GetResource(REFIID iid, void **p) override { return chip()->GetResource(iid, p); }
+    STDMETHODIMP GetResource(REFIID iid, void **p) override {
+        IMFDXGIBuffer *b = chip();
+        return tone && b == theirs ? E_FAIL : b->GetResource(iid, p);  // the change failed: 8 bits were promised, that one has 10
+    }
     STDMETHODIMP GetSubresourceIndex(UINT *n) override { return chip()->GetSubresourceIndex(n); }
     STDMETHODIMP GetUnknown(REFIID key, REFIID iid, void **p) override { return chip()->GetUnknown(key, iid, p); }
     STDMETHODIMP SetUnknown(REFIID key, IUnknown *u) override { return chip()->SetUnknown(key, u); }
@@ -216,9 +421,13 @@ class Decoder final : public IMFTransform {
     HANDLE handle = nullptr;                     // tells when it was exchanged for another,
     AVBufferRef *chip = nullptr;                 // and the same for FFmpeg
     AVBufferRef *handed = nullptr;               // see Picture: count
+    Tone *tone = nullptr;   // changes HDR to ordinary colours on this chip
+    bool no_tone = false;   // the chip cannot
+    bool toned = false;     // HDR in ordinary colours is on offer, as the 8-bit choice
     bool on_chip = false;   // the chip decodes; otherwise the processor
     bool ready = false;     // frame holds a picture that was not delivered yet
     bool draining = false;
+    bool announced = false;  // the type of the pictures, at the first one
     UINT32 w = 0, h = 0;    // what the output type currently promises
     bool deep = false;      // the picture has 10 bits
     bool wide = false;      // so has the output (P010); otherwise it is NV12, 8 bits
@@ -351,6 +560,8 @@ class Decoder final : public IMFTransform {
         if (handle) manager->CloseDeviceHandle(handle);
         handle = nullptr;
         drop(manager);
+        drop(tone);
+        no_tone = false;
         av_buffer_unref(&chip);
     }
 
@@ -385,6 +596,12 @@ class Decoder final : public IMFTransform {
             if (SUCCEEDED(in->GetItem(*k, &v))) t->SetItem(*k, v);
             PropVariantClear(&v);
         }
+        if (!wide10 && toned) {
+            t->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+            t->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+            t->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+            t->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+        }
         UINT32 x;
         if (ctx && FAILED(t->GetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, &x)) && ctx->color_range != AVCOL_RANGE_UNSPECIFIED)
             t->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE,
@@ -407,6 +624,15 @@ class Decoder final : public IMFTransform {
         return S_OK;
     }
 
+    // Is the waiting picture HDR (HLG) that we can hand out in ordinary colours? Without the chip it stays pale.
+    bool can_tone() {
+        if (frame->format != AV_PIX_FMT_D3D11 || kind(frame) != AV_PIX_FMT_P010 || frame->color_trc != AVCOL_TRC_ARIB_STD_B67 ||
+            frame->colorspace != AVCOL_SPC_BT2020_NCL || frame->color_range == AVCOL_RANGE_JPEG)
+            return false;
+        if (!tone && !no_tone) no_tone = !(tone = Tone::make(side()->device));
+        return tone;
+    }
+
     // Hands out FFmpeg's own picture, or a copy: when a program holds so many that FFmpeg could run out of them, when the left
     // or upper edge is cut (whoever draws starts at the corner), and when it wants textures FFmpeg's could not be.
     HRESULT on_the_chip(IMFMediaBuffer **b) {
@@ -416,10 +642,28 @@ class Decoder final : public IMFTransform {
                             !(bind & ~side()->BindFlags);
         Picture *p = new (std::nothrow) Picture;
         if (!p) return E_OUTOFMEMORY;
-        const HRESULT hr = p->init(frame, direct, handed, bind, misc);
+        const HRESULT hr = p->init(frame, direct, handed, bind, misc, toned && !wide ? tone : nullptr);
         if (SUCCEEDED(hr)) *b = p;
         else p->Release();
         return hr;
+    }
+
+    // The changed picture for a program that brought a sample of its own.
+    HRESULT toned_to(IMFMediaBuffer *b) {
+        IMFMediaBuffer *p = nullptr;
+        IMF2DBuffer2 *from = nullptr;
+        BYTE *d = nullptr;
+        DWORD max = 0;
+        HRESULT hr = on_the_chip(&p);
+        if (SUCCEEDED(hr)) hr = p->QueryInterface(__uuidof(IMF2DBuffer2), reinterpret_cast<void **>(&from));
+        if (SUCCEEDED(hr)) hr = b->Lock(&d, &max, nullptr);
+        if (SUCCEEDED(hr)) {
+            hr = max < bytes(wide) ? MF_E_BUFFERTOOSMALL : from->ContiguousCopyTo(d, bytes(wide));
+            b->Unlock();
+        }
+        drop(from);
+        drop(p);
+        return SUCCEEDED(hr) ? b->SetCurrentLength(bytes(wide)) : hr;
     }
 
     // Brings a picture back from the chip, for a program that takes only 8 of its 10 bits or has a sample of its own. Slow.
@@ -656,6 +900,7 @@ public:
         h = nh & ~1u;
         const HRESULT hr = start();
         wide = deep;
+        toned = announced = false;
         if (FAILED(hr)) {
             close();
             drop(in);
@@ -762,10 +1007,18 @@ public:
         HRESULT hr = next_frame();
         if (FAILED(hr)) return hr;
         const bool d = kind(frame) == AV_PIX_FMT_YUV420P10 || kind(frame) == AV_PIX_FMT_P010;
-        if (static_cast<UINT32>(frame->width) != w || static_cast<UINT32>(frame->height) != h || d != deep) {
+        const bool tones = can_tone();
+        // Always at the first picture, as Microsoft's decoders do: without that a player that shows its pictures nowhere stopped
+        // after three of them and never came to the end of the clip.
+        if (static_cast<UINT32>(frame->width) != w || static_cast<UINT32>(frame->height) != h || d != deep || tones != toned || !announced) {
+            announced = true;
             w = frame->width;
             h = frame->height;
             if (d != deep) wide = deep = d;
+            if (tones != toned) {
+                toned = tones;
+                wide = deep && !toned;  // the better one comes first
+            }
             drop(out);
             o->dwStatus = MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE;
             return MF_E_TRANSFORM_STREAM_CHANGE;
@@ -775,7 +1028,7 @@ public:
         // player that took its chip back and still waits for samples of ours).
         IMFSample *s = o->pSample;
         IMFMediaBuffer *b = nullptr;
-        const bool stays = !s && frame->format == AV_PIX_FMT_D3D11 && wide == deep;
+        const bool stays = !s && frame->format == AV_PIX_FMT_D3D11 && (wide == deep || toned);
         if (s) {
             hr = s->GetBufferByIndex(0, &b);
         } else {
@@ -783,8 +1036,12 @@ public:
             if (SUCCEEDED(hr)) hr = stays ? on_the_chip(&b) : MFCreateMemoryBuffer(bytes(wide), &b);
             if (SUCCEEDED(hr)) hr = s->AddBuffer(b);
         }
-        if (SUCCEEDED(hr) && !stays && frame->format == AV_PIX_FMT_D3D11) hr = fetch();
-        if (SUCCEEDED(hr) && !stays) hr = copy_to(b);
+        if (SUCCEEDED(hr) && !stays && toned && !wide) {
+            hr = toned_to(b);
+        } else if (SUCCEEDED(hr) && !stays) {
+            if (frame->format == AV_PIX_FMT_D3D11) hr = fetch();
+            if (SUCCEEDED(hr)) hr = copy_to(b);
+        }
         drop(b);
         if (FAILED(hr)) {
             if (!o->pSample) drop(s);
