@@ -1,0 +1,27 @@
+# Only what is listed here is public. Notes, tests, tools, old versions and builds stay on the PC.
+# This file belongs in the project's main folder, next to native/ and publish/ (see publish/FILES.txt).
+/*
+!/.gitignore
+!/README.md
+!/LICENSE.md
+!/NOTICE.md
+!/FFmpeg-LICENSE.txt
+!/docs/
+/docs/*
+!/docs/screen-photos.png
+!/native/
+/native/*
+!/native/hevcdec.cpp
+!/native/wintest.cpp
+!/native/storebox.cpp
+!/native/build.cmd
+!/native/install.cmd
+!/native/uninstall.cmd
+!/publish/
+/publish/*
+!/publish/installer/
+/publish/installer/*
+!/publish/installer/setup.iss
+!/publish/installer/build.cmd
+!/publish/installer/license.txt
+!/publish/installer/check.py
